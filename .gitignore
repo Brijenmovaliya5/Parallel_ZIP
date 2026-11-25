@@ -1,0 +1,9 @@
+# build outputs
+build/
+pzip
+wzip
+unzip
+pzip-tsan
+pzip-asan
+# generated test inputs (make data / tests/gen_data.sh)
+tests/data/
