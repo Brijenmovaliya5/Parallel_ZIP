@@ -22,11 +22,17 @@
 #include <pthread.h>
 #include <stddef.h>
 
+/* Job flags (used in archive mode, where each file is stored separately). */
+#define JOB_FIRST_CHUNK 1u     /* first chunk of its file: write the header  */
+#define JOB_LAST_CHUNK  2u     /* last chunk of its file: end the last run   */
+
 /* One unit of work: compress one chunk of one input file. */
 typedef struct {
     const unsigned char *data; /* pointer into an mmap'd file (not owned)   */
     size_t len;                /* bytes in this chunk (always > 0)          */
     size_t index;              /* global job number 0..N-1 = output order   */
+    size_t input;              /* which input file the chunk belongs to     */
+    unsigned flags;            /* JOB_FIRST_CHUNK / JOB_LAST_CHUNK          */
 } job_t;
 
 typedef struct {

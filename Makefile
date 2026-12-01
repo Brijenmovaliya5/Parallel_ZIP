@@ -14,7 +14,7 @@ CFLAGS   = -std=gnu11 -Wall -Wextra -O2 -g -pthread -Iinclude
 DEPFLAGS = -MMD -MP
 LDFLAGS  = -pthread
 
-SRCS = src/main.c src/queue.c src/threadpool.c src/rle.c
+SRCS = src/main.c src/queue.c src/threadpool.c src/rle.c src/archive.c
 OBJS = $(SRCS:src/%.c=build/%.o)
 HDRS = $(wildcard include/*.h)
 BINS = pzip wzip unzip
@@ -44,11 +44,12 @@ build/%.o: src/%.c | build
 build:
 	mkdir -p build
 
-# ---- reference tools (self-contained, share no code with pzip) -----------
+# ---- reference tools (share no code with pzip; unzip only includes the
+#      archive format constants from include/archive.h) ----------------------
 wzip: tools/wzip.c
 	$(CC) $(CFLAGS) -o $@ $<
 
-unzip: tools/unzip.c
+unzip: tools/unzip.c include/archive.h
 	$(CC) $(CFLAGS) -o $@ $<
 
 # ---- unit tests -------------------------------------------------------------
@@ -83,6 +84,8 @@ valgrind: all data-small
 	    $(D)/empty.txt $(D)/split_c.txt $(D)/split_d.txt $(D)/source.txt > /dev/null
 	@echo "== valgrind: one thread, odd chunk size"
 	PZIP_CHUNK=1000 $(VG) ./pzip -t 1 $(D)/short_runs.bin > /dev/null
+	@echo "== valgrind: archive mode (-r) on a folder, tiny chunks"
+	PZIP_CHUNK=7 PZIP_THREADS=4 $(VG) ./pzip -r $(D) > /dev/null
 	@echo "== valgrind: only empty files"
 	$(VG) ./pzip $(D)/empty.txt $(D)/empty2.txt > /dev/null
 	@echo "== valgrind: missing file (expect exit status 1, no leaks)"

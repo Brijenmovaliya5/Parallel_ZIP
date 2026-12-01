@@ -11,6 +11,9 @@
 #   1. pzip exits with status 0,
 #   2. pzip output == wzip output, byte for byte (cmp),
 #   3. unzip(pzip output) == the original input(s) concatenated.
+# Archive mode (-r) is checked by round trips of whole folders (diff -r),
+# identical archives for every thread/chunk setting, and hand-made malicious
+# archives that must be refused.
 # Plus a few exact-byte checks that do not depend on wzip at all, the error
 # behaviour (usage message, missing files, bad settings), and a repeated
 # stress run with tiny chunks to shake out ordering bugs.
@@ -193,6 +196,118 @@ expect_status "PZIP_CHUNK=abc"      1 env PZIP_CHUNK=abc "$PZIP" "$D/small.txt"
 expect_status "PZIP_THREADS=-3"     1 env PZIP_THREADS=-3 "$PZIP" "$D/small.txt"
 expect_status "-t 0"                1 "$PZIP" -t 0 "$D/small.txt"
 expect_status "only empty files"    0 "$PZIP" "$D/empty.txt" "$D/empty2.txt"
+
+section "archive mode (-r): folders and separate files"
+A=$TMP/arc
+mkdir -p "$A/src/myfolder/sub/deeper" "$A/src/myfolder/empty_dir" "$A/other"
+cp "$D/small.txt" "$D/empty.txt" "$A/src/myfolder/"
+cp "$D/random.bin" "$A/src/myfolder/sub/"
+cp "$D/runs.bin" "$D/repeated.txt" "$A/src/myfolder/sub/deeper/"
+printf 'xxxx' > "$A/src/myfolder/sub/a.txt"     # a run that continues into the
+printf 'xxyy' > "$A/src/myfolder/sub/b.txt"     # next file must NOT be merged
+printf 'hi'   > "$A/src/myfolder/name with spaces.txt"
+printf '#!/bin/sh\necho hi\n' > "$A/src/myfolder/run.sh" && chmod 755 "$A/src/myfolder/run.sh"
+printf 'other' > "$A/other/a.txt"
+
+# exact bytes for one small file: magic, version, header, records, end marker
+"$PZIP" -r "$D/example.txt" > "$TMP/o.pz"
+mode=$((8#$(stat -c %a "$D/example.txt")))
+want="000000005"0"5a415201"46$(le32 $mode)0b00$(printf 'example.txt' | od -An -tx1 | tr -d ' \n')"0700000000000000$(le32 4)61$(le32 3)62"45
+[[ $(hex "$TMP/o.pz") == "$want" ]] && pass "archive bytes for example.txt" \
+    || fail "archive bytes: got $(hex "$TMP/o.pz"), want $want"
+
+# Round trip of a whole folder; every variant must give the SAME archive.
+first=""
+for v in "" "PZIP_THREADS=1" "PZIP_CHUNK=7 PZIP_THREADS=16" "PZIP_CHUNK=4099 PZIP_THREADS=3"; do
+    label="folder round trip [${v:-defaults}]"
+    rm -rf "$A/out" && mkdir "$A/out"
+    # shellcheck disable=SC2086
+    if ! env $v "$PZIP" -r "$A/src/myfolder" > "$A/t.pz" 2> "$TMP/err"; then
+        fail "$label: pzip -r failed: $(head -c 300 "$TMP/err")"
+    elif ! "$UNZIP" -d "$A/out" "$A/t.pz" > /dev/null 2> "$TMP/err"; then
+        fail "$label: unzip failed: $(head -c 300 "$TMP/err")"
+    elif ! diff -r "$A/src/myfolder" "$A/out/myfolder" > "$TMP/diff" 2>&1; then
+        fail "$label: extracted folder differs: $(head -3 "$TMP/diff")"
+    elif [[ -n $first ]] && ! cmp -s "$A/t.pz" "$first"; then
+        fail "$label: archive differs from the default run"
+    else
+        pass "$label"
+    fi
+    [[ -z $first ]] && cp "$A/t.pz" "$A/first.pz" && first=$A/first.pz
+done
+[[ -x $A/out/myfolder/run.sh ]] && pass "permissions kept (run.sh executable)" \
+    || fail "run.sh lost its executable bit"
+[[ -d $A/out/myfolder/empty_dir ]] && pass "empty folder restored" || fail "empty folder missing"
+
+# Several files -> one archive -> separate files again
+rm -rf "$A/out2"
+if "$PZIP" -r "$A/src/myfolder/sub/a.txt" "$A/src/myfolder/sub/b.txt" "$D/random.bin" > "$A/f.pz" \
+    && "$UNZIP" -d "$A/out2" "$A/f.pz" > /dev/null \
+    && cmp -s "$A/out2/a.txt" "$A/src/myfolder/sub/a.txt" \
+    && cmp -s "$A/out2/b.txt" "$A/src/myfolder/sub/b.txt" \
+    && cmp -s "$A/out2/random.bin" "$D/random.bin"; then
+    pass "3 files -> 1 archive -> 3 separate files"
+else
+    fail "separate files round trip"
+fi
+
+if [[ $QUICK -eq 0 ]]; then
+    rm -rf "$A/out3"
+    "$PZIP" -r "$D/large.bin" "$D/repeated.txt" > "$A/big.pz" && "$UNZIP" -d "$A/out3" "$A/big.pz" > /dev/null \
+        && cmp -s "$A/out3/large.bin" "$D/large.bin" && cmp -s "$A/out3/repeated.txt" "$D/repeated.txt" \
+        && pass "large.bin + repeated.txt archive round trip" || fail "large archive round trip"
+fi
+
+"$UNZIP" -l "$A/first.pz" > "$TMP/list"
+grep -q '  myfolder/sub/deeper/runs.bin$' "$TMP/list" && grep -q '  myfolder/empty_dir/$' "$TMP/list" \
+    && pass "-l lists files and folders" || fail "-l output: $(head -5 "$TMP/list")"
+expect_status "-l on a plain stream" 1 "$UNZIP" -l "$TMP/o.z"
+
+# Overwriting needs -o
+expect_status "existing file is not overwritten" 1 "$UNZIP" -d "$A/out" "$A/first.pz"
+grep -q 'already exists' "$TMP/err" && pass "... and says why" || fail "no 'already exists' message"
+expect_status "-o overwrites" 0 "$UNZIP" -o -d "$A/out" "$A/first.pz"
+
+# "." stores the folder's contents without a prefix and never the archive itself
+(cd "$A/src/myfolder/sub" && "$OLDPWD/$PZIP" -r . > self.pz 2> "$TMP/err")
+"$UNZIP" -l "$A/src/myfolder/sub/self.pz" > "$TMP/list"
+grep -q '  a.txt$' "$TMP/list" && ! grep -q 'self.pz' "$TMP/list" && grep -q 'archive being written' "$TMP/err" \
+    && pass "'pzip -r . > x.pz' skips x.pz" || fail "self-archive: $(cat "$TMP/err")"
+rm -f "$A/src/myfolder/sub/self.pz"
+
+# Symbolic links inside a folder are skipped with a warning
+mkdir -p "$A/links" && printf 'data' > "$A/links/real.txt" && ln -sf /etc/passwd "$A/links/link"
+"$PZIP" -r "$A/links" > "$A/l.pz" 2> "$TMP/err"
+"$UNZIP" -l "$A/l.pz" > "$TMP/list"
+grep -q 'skipping' "$TMP/err" && ! grep -q 'links/link' "$TMP/list" && grep -q 'links/real.txt' "$TMP/list" \
+    && pass "symbolic link skipped with a warning" || fail "symlink handling"
+
+expect_status "two inputs with the same name" 1 "$PZIP" -r "$A/src/myfolder/sub/a.txt" "$A/other/a.txt"
+expect_status "missing input in -r mode" 1 "$PZIP" -r "$A/src/myfolder" /nonexistent
+[[ ! -s $TMP/out ]] && pass "-r: no partial output on error" || fail "-r: partial output written"
+head -c -3 "$A/first.pz" > "$A/trunc.pz"
+expect_status "truncated archive" 1 "$UNZIP" -d "$A/out_t" "$A/trunc.pz"
+
+# Crafted archives: names that try to escape the destination folder
+craft() {   # craft NAME OUT: one 'F' entry called NAME holding "x"
+    { printf '\0\0\0\0PZAR\1F\244\1\0\0'
+      printf "\\$(printf %03o ${#1})\\0"
+      printf '%s' "$1"
+      printf '\1\0\0\0\0\0\0\0\1\0\0\0xE'; } > "$2"
+}
+mkdir -p "$A/jail"
+craft "ok.txt" "$A/ok.pz"
+"$UNZIP" -d "$A/jail" "$A/ok.pz" > /dev/null && [[ $(cat "$A/jail/ok.txt") == x ]] \
+    && pass "hand-made archive extracts (the crafting helper is correct)" || fail "crafted ok.pz"
+for evil in "../evil.txt" "a/../../evil.txt" "$A/evil_abs.txt" "./x" "a//b"; do
+    craft "$evil" "$A/evil.pz"
+    expect_status "refuses name '$evil'" 1 "$UNZIP" -d "$A/jail" "$A/evil.pz"
+done
+[[ ! -e $A/evil.txt && ! -e $A/evil_abs.txt ]] && pass "nothing written outside the folder" \
+    || fail "a file escaped the destination folder"
+mkdir -p "$A/victim" "$A/out4" && ln -sfn "$A/victim" "$A/out4/myfolder"
+expect_status "does not write through a symlinked folder" 1 "$UNZIP" -d "$A/out4" "$A/first.pz"
+[[ -z $(ls -A "$A/victim") ]] && pass "symlink target left untouched" || fail "wrote through a symlink"
 
 printf '\n%d passed, %d failed\n' "$PASS" "$FAIL"
 [[ $FAIL -eq 0 ]]

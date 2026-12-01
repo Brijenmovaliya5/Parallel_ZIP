@@ -2,6 +2,7 @@
  * main.c - pzip: a parallel run-length-encoding (RLE) file compressor.
  *
  * Usage:  ./pzip [-t threads] file1 [file2 ...] > output.z
+ *         ./pzip -r [-t threads] file_or_folder ... > backup.pz   (archive)
  *
  * Environment (mainly for testing / benchmarking):
  *   PZIP_CHUNK=<bytes>   chunk size (default 1 MiB; 1..1 GiB)
@@ -36,6 +37,20 @@
  *   (different character) before writing its own records. After the final
  *   job, main() writes whatever is still pending.
  *
+ * ARCHIVE MODE (-r, see archive.h)
+ *   The inputs become a list of files AND folders (folders are walked
+ *   recursively). File chunks go through exactly the same pool, queue and
+ *   semaphore chain; the only differences are inside the ordered critical
+ *   section:
+ *     - the first chunk of file k first writes the headers of every entry up
+ *       to and including k (folders and empty files have no jobs, so their
+ *       headers are written by the next job that comes along, or by main at
+ *       the end);
+ *     - the last chunk of a file writes its pending run immediately, so runs
+ *       are never merged across files and every file decodes on its own.
+ *   main() writes the magic before the workers start, and the remaining
+ *   headers plus the end marker after they have been joined.
+ *
  *   ctx->pending needs no mutex: it is only touched between sem_wait(&sems[i])
  *   and sem_post(&sems[i+1]), and the semaphore chain guarantees that at most
  *   one job is ever in that region (and that job i's writes are visible to
@@ -54,6 +69,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "archive.h"
 #include "queue.h"
 #include "rle.h"
 #include "threadpool.h"
@@ -85,6 +101,11 @@ typedef struct {
     const char *error;         /* first error message, NULL if none           */
     int error_errno;           /* errno captured with it                      */
 
+    /* Archive mode only (entries == NULL in plain mode). */
+    const archive_list_t *entries; /* every file and folder, in archive order */
+    const mapped_file_t *inputs;   /* inputs[k] = mapping of entries[k]       */
+    size_t next_header;            /* first entry whose header is not written */
+
     /* Where the workers' time goes (summed over all jobs; PZIP_VERBOSE). */
     double encode_seconds;     /* parallel RLE encoding                       */
     double wait_seconds;       /* blocked in sem_wait, waiting for our turn   */
@@ -95,6 +116,7 @@ typedef struct {
     int nthreads;
     size_t chunk_size;
     int verbose;
+    int archive;               /* -r: keep file names and folders      */
     int first_file;            /* index in argv of the first file name */
 } config_t;
 
@@ -126,6 +148,7 @@ static int parse_config(int argc, char *argv[], config_t *cfg)
     cfg->nthreads = ncpu > 0 ? ncpu : 1;
     cfg->chunk_size = DEFAULT_CHUNK_SIZE;
     cfg->verbose = getenv("PZIP_VERBOSE") != NULL;
+    cfg->archive = 0;
 
     if ((env = getenv("PZIP_CHUNK")) != NULL) {
         if (parse_number(env, 1, RLE_MAX_CHUNK, &v) != 0) {
@@ -145,14 +168,17 @@ static int parse_config(int argc, char *argv[], config_t *cfg)
     }
 
     int opt;
-    while ((opt = getopt(argc, argv, "t:")) != -1) {
-        if (opt == 't' && parse_number(optarg, 1, MAX_THREADS, &v) == 0) {
+    while ((opt = getopt(argc, argv, "t:r")) != -1) {
+        if (opt == 'r') {
+            cfg->archive = 1;
+        } else if (opt == 't' && parse_number(optarg, 1, MAX_THREADS, &v) == 0) {
             cfg->nthreads = (int)v;          /* the flag overrides the env var */
         } else {
             if (opt == 't')
                 fprintf(stderr, "pzip: invalid thread count '%s' (expected 1..%d)\n",
                         optarg, MAX_THREADS);
-            fprintf(stderr, "usage: pzip [-t threads] file1 [file2 ...]\n");
+            fprintf(stderr, "usage: pzip [-t threads] file1 [file2 ...] > out.z\n"
+                            "       pzip -r [-t threads] file_or_folder ... > backup.pz\n");
             return -1;
         }
     }
@@ -196,7 +222,8 @@ static int map_file(const char *path, mapped_file_t *mf)
     }
     if (!S_ISREG(st.st_mode)) {              /* directories, pipes, devices */
         close(fd);
-        fprintf(stderr, "pzip: cannot open file '%s': not a regular file\n", path);
+        fprintf(stderr, "pzip: cannot open file '%s': not a regular file%s\n", path,
+                S_ISDIR(st.st_mode) ? " (use -r to archive a folder)" : "");
         return -1;
     }
 
@@ -257,6 +284,9 @@ static int ctx_init(pzip_ctx_t *ctx, size_t total_jobs)
     ctx->pending.count = 0;
     ctx->error = NULL;
     ctx->error_errno = 0;
+    ctx->entries = NULL;
+    ctx->inputs = NULL;
+    ctx->next_header = 0;
     ctx->encode_seconds = ctx->wait_seconds = ctx->write_seconds = 0.0;
     return 0;
 }
@@ -339,6 +369,31 @@ static int write_merged(pzip_ctx_t *ctx, const rle_buf_t *out)
     return 0;
 }
 
+/*
+ * Archive mode: write the headers of entries next_header .. end-1 (folders,
+ * empty files, and finally the file whose first chunk is being written).
+ * Called inside the ordered critical section, or by main when no worker is
+ * running. Returns 0 on success, -1 on a write error.
+ */
+static int write_headers_until(pzip_ctx_t *ctx, size_t end)
+{
+    for (; ctx->next_header < end; ctx->next_header++) {
+        size_t k = ctx->next_header;
+        if (archive_write_header(stdout, &ctx->entries->items[k], ctx->inputs[k].size) != 0)
+            return -1;
+    }
+    return 0;
+}
+
+/* Archive mode: the file just ended, so its last run is complete. */
+static int flush_pending(pzip_ctx_t *ctx)
+{
+    if (rle_write_run(stdout, ctx->pending) != 0)
+        return -1;
+    ctx->pending.count = 0;
+    return 0;
+}
+
 /* Run by a worker thread for every job it takes from the queue. */
 static void compress_job(const job_t *job, void *arg)
 {
@@ -363,7 +418,18 @@ static void compress_job(const job_t *job, void *arg)
         ctx->error = "cannot encode chunk";
         ctx->error_errno = encode_errno;
     }
+    int archive = ctx->entries != NULL;
+    if (ctx->error == NULL && archive && (job->flags & JOB_FIRST_CHUNK) &&
+        write_headers_until(ctx, job->input + 1) != 0) {
+        ctx->error = "write error";
+        ctx->error_errno = errno;
+    }
     if (ctx->error == NULL && write_merged(ctx, &out) != 0) {
+        ctx->error = "write error";
+        ctx->error_errno = errno;
+    }
+    if (ctx->error == NULL && archive && (job->flags & JOB_LAST_CHUNK) &&
+        flush_pending(ctx) != 0) {
         ctx->error = "write error";
         ctx->error_errno = errno;
     }
@@ -416,8 +482,8 @@ int main(int argc, char *argv[])
     if (parse_config(argc, argv, &cfg) != 0)
         return 1;
 
-    int nfiles = argc - cfg.first_file;
-    if (nfiles <= 0) {
+    int nargs = argc - cfg.first_file;
+    if (nargs <= 0) {
         printf("pzip: file1 [file2 ...]\n");
         return 1;
     }
@@ -427,26 +493,54 @@ int main(int argc, char *argv[])
     threadpool_t *pool = NULL;
     pzip_ctx_t ctx;
     int ctx_ready = 0;
+    mapped_file_t *files = NULL;
+    size_t ninputs = (size_t)nargs;
+    archive_list_t entries;
+    archive_list_init(&entries);
 
-    mapped_file_t *files = calloc((size_t)nfiles, sizeof *files);
+    /* Phase 0 (archive mode only): walk the folders and list every file and
+     * folder to store. stdout's identity is passed along so that
+     * `pzip -r . > backup.pz` does not try to put backup.pz inside itself. */
+    if (cfg.archive) {
+        struct stat out_st;
+        const struct stat *self = NULL;
+        if (fstat(STDOUT_FILENO, &out_st) == 0 && S_ISREG(out_st.st_mode))
+            self = &out_st;
+        for (int i = 0; i < nargs; i++)
+            if (archive_collect(&entries, argv[cfg.first_file + i], self) != 0)
+                goto cleanup;
+        if (archive_check_unique(&entries) != 0)
+            goto cleanup;
+        ninputs = entries.count;
+    }
+
+    files = calloc(ninputs > 0 ? ninputs : 1, sizeof *files);
     if (files == NULL) {
         perror("pzip: calloc");
-        return 1;
+        goto cleanup;
     }
 
     /* Phase 1: map every input file and count the jobs. This happens before
      * any thread starts or any byte is written, so a bad file name exits
      * cleanly with no partial output, and the semaphore array can be sized
-     * exactly. */
+     * exactly. (Archive mode: folders have nothing to map and no jobs.) */
     size_t total_bytes = 0, total_jobs = 0;
-    for (int i = 0; i < nfiles; i++) {
-        if (map_file(argv[cfg.first_file + i], &files[i]) != 0)
+    int nfiles = 0;
+    for (size_t i = 0; i < ninputs; i++) {
+        if (cfg.archive && entries.items[i].type == ARCHIVE_DIR) {
+            files[i].path = entries.items[i].path;
+            continue;
+        }
+        const char *path = cfg.archive ? entries.items[i].path
+                                       : argv[cfg.first_file + (int)i];
+        if (map_file(path, &files[i]) != 0)
             goto cleanup;
+        nfiles++;
         total_bytes += files[i].size;
         total_jobs += chunks_in(files[i].size, cfg.chunk_size);
     }
 
-    if (total_jobs == 0) {          /* only empty files: empty output */
+    if (total_jobs == 0 && !cfg.archive) {   /* only empty files: empty output */
         status = 0;
         goto cleanup;
     }
@@ -459,45 +553,74 @@ int main(int argc, char *argv[])
     }
     ctx_ready = 1;
 
-    /* Phase 3: start the fixed-size pool (never more threads than jobs). */
-    int nthreads = cfg.nthreads;
-    if ((size_t)nthreads > total_jobs)
-        nthreads = (int)total_jobs;
-    pool = threadpool_create(nthreads, nthreads * QUEUE_SLOTS_PER_THREAD,
-                             compress_job, &ctx);
-    if (pool == NULL) {
-        fprintf(stderr, "pzip: cannot create thread pool\n");
-        goto cleanup;
-    }
-
-    /* Phase 4: the main thread is the PRODUCER. Jobs are pushed in index
-     * order; the queue is FIFO, so they are also taken in index order. That
-     * matters: the lowest unfinished job is always held by some worker (or
-     * next in line), so the semaphore chain can never deadlock. */
-    size_t index = 0;
-    for (int f = 0; f < nfiles; f++) {
-        for (size_t off = 0; off < files[f].size; off += cfg.chunk_size) {
-            size_t left = files[f].size - off;
-            job_t job = {
-                .data  = files[f].addr + off,
-                .len   = left < cfg.chunk_size ? left : cfg.chunk_size,
-                .index = index++,
-            };
-            if (threadpool_submit(pool, &job) != 0) {   /* cannot happen */
-                fprintf(stderr, "pzip: job queue closed unexpectedly\n");
-                goto cleanup;
-            }
+    /* Archive mode: the magic goes out before any worker exists, so writing
+     * it needs no synchronisation. */
+    if (cfg.archive) {
+        ctx.entries = &entries;
+        ctx.inputs = files;
+        if (archive_write_magic(stdout) != 0) {
+            ctx.error = "write error";
+            ctx.error_errno = errno;
         }
     }
 
-    /* Phase 5: no more jobs. Workers drain the queue and exit; join them.
-     * After this, no other thread touches ctx or stdout. */
-    threadpool_join(pool);
+    if (total_jobs > 0 && ctx.error == NULL) {
+        /* Phase 3: start the fixed-size pool (never more threads than jobs). */
+        int nthreads = cfg.nthreads;
+        if ((size_t)nthreads > total_jobs)
+            nthreads = (int)total_jobs;
+        pool = threadpool_create(nthreads, nthreads * QUEUE_SLOTS_PER_THREAD,
+                                 compress_job, &ctx);
+        if (pool == NULL) {
+            fprintf(stderr, "pzip: cannot create thread pool\n");
+            goto cleanup;
+        }
 
-    /* Phase 6: the last job left its final run pending - write it now. */
-    if (ctx.error == NULL && rle_write_run(stdout, ctx.pending) != 0) {
-        ctx.error = "write error";
-        ctx.error_errno = errno;
+        /* Phase 4: the main thread is the PRODUCER. Jobs are pushed in index
+         * order; the queue is FIFO, so they are also taken in index order.
+         * That matters: the lowest unfinished job is always held by some
+         * worker (or next in line), so the semaphore chain can never
+         * deadlock. */
+        size_t index = 0;
+        for (size_t f = 0; f < ninputs; f++) {
+            for (size_t off = 0; off < files[f].size; off += cfg.chunk_size) {
+                size_t left = files[f].size - off;
+                size_t len = left < cfg.chunk_size ? left : cfg.chunk_size;
+                job_t job = {
+                    .data  = files[f].addr + off,
+                    .len   = len,
+                    .index = index++,
+                    .input = f,
+                    .flags = (off == 0 ? JOB_FIRST_CHUNK : 0u) |
+                             (len == left ? JOB_LAST_CHUNK : 0u),
+                };
+                if (threadpool_submit(pool, &job) != 0) {   /* cannot happen */
+                    fprintf(stderr, "pzip: job queue closed unexpectedly\n");
+                    goto cleanup;
+                }
+            }
+        }
+
+        /* Phase 5: no more jobs. Workers drain the queue and exit; join
+         * them. After this, no other thread touches ctx or stdout. */
+        threadpool_join(pool);
+    }
+
+    /* Phase 6: finish the output. Plain mode: the last job left its final
+     * run pending - write it now. Archive mode: every file already ended its
+     * own last run; write the headers no job wrote (trailing folders and
+     * empty files) and the end marker. */
+    if (ctx.error == NULL) {
+        int rc;
+        if (cfg.archive)
+            rc = (write_headers_until(&ctx, ninputs) != 0 ||
+                  archive_write_end(stdout) != 0) ? -1 : 0;
+        else
+            rc = rle_write_run(stdout, ctx.pending);
+        if (rc != 0) {
+            ctx.error = "write error";
+            ctx.error_errno = errno;
+        }
     }
     if (fflush(stdout) != 0 && ctx.error == NULL) {
         ctx.error = "write error";
@@ -510,7 +633,8 @@ int main(int argc, char *argv[])
 
     if (cfg.verbose)
         print_stats(pool, &ctx, nfiles, total_bytes, cfg.chunk_size, total_jobs,
-                    threadpool_jobs_completed(pool), now_seconds() - t_start);
+                    pool ? threadpool_jobs_completed(pool) : 0,
+                    now_seconds() - t_start);
 
 cleanup:
     /* Phase 7: release everything, in reverse order of creation. The pool is
@@ -519,8 +643,10 @@ cleanup:
     threadpool_destroy(pool);                  /* NULL-safe */
     if (ctx_ready)
         ctx_destroy(&ctx);
-    for (int i = 0; i < nfiles; i++)
-        unmap_file(&files[i]);
+    if (files != NULL)
+        for (size_t i = 0; i < ninputs; i++)
+            unmap_file(&files[i]);
     free(files);
+    archive_list_free(&entries);
     return status;
 }

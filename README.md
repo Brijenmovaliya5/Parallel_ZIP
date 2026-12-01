@@ -14,8 +14,15 @@ it brings together the core systems concepts in one runnable program
 mutexes, semaphores as an ordering mechanism, clean shutdown) and checks them
 with valgrind and ThreadSanitizer.
 
+**Archive mode** (`-r`) keeps file names and folders: `pzip -r myfolder
+notes.txt > backup.pz` stores every file and folder separately (still
+compressed in parallel by the same thread pool), and `./unzip backup.pz`
+re-creates them.
+
 ```
-make && ./pzip file1 [file2 ...] > output.z
+make && ./pzip file1 [file2 ...] > output.z     # one stream, like gzip
+./pzip -r myfolder > backup.pz                  # archive: folders + names
+./unzip backup.pz                               # restores myfolder/
 ```
 
 ---
@@ -23,7 +30,7 @@ make && ./pzip file1 [file2 ...] > output.z
 ## Contents
 
 1. [Quick start](#quick-start)
-2. [Output format](#output-format)
+2. [Output format](#output-format) (and [archive format](#archive-format--r))
 3. [Project layout](#project-layout)
 4. [How it works (flow diagram)](#how-it-works)
 5. [Design explained](#design-explained)
@@ -51,7 +58,14 @@ cmp restored <(cat a.txt b.txt) && echo "round trip OK"
 PZIP_CHUNK=4096 ./pzip big.bin > out.z     # 4 KiB chunks (default 1 MiB)
 PZIP_VERBOSE=1 ./pzip big.bin > /dev/null  # print job/thread/timing statistics
 
-make test        # unit tests + 106 end-to-end checks (generates tests/data/, ~210 MB)
+# Archive mode: folders and separate files
+./pzip -r myfolder notes.txt > backup.pz   # compress a folder and a file
+./unzip -l backup.pz                       # list what is inside
+./unzip backup.pz                          # extract here (re-creates myfolder/ and notes.txt)
+./unzip -d restore backup.pz               # extract into the folder restore/
+./unzip -o backup.pz                       # overwrite files that already exist
+
+make test        # unit tests + 135 end-to-end checks (generates tests/data/, ~210 MB)
 make valgrind    # memcheck: leaks and invalid accesses
 make tsan        # ThreadSanitizer build + tests (data races)
 make asan        # AddressSanitizer + UBSan build + tests
@@ -65,6 +79,10 @@ make clean       # remove binaries (make distclean also deletes tests/data)
 | `PZIP_THREADS=N` | same as `-t` (the flag wins if both are given) | `get_nprocs()` |
 | `PZIP_CHUNK=BYTES` | chunk size (1..1 GiB) | 1 MiB |
 | `PZIP_VERBOSE=1` | statistics on stderr | off |
+| `-r` | archive mode: accept folders, keep names (see below) | off |
+
+`unzip` options (archives only): `-l` list, `-d DIR` extract into `DIR`,
+`-o` overwrite existing files. A plain `.z` stream is still written to stdout.
 
 Behaviour required by the spec:
 
@@ -87,6 +105,42 @@ output:  [04 00 00 00]['a'][03 00 00 00]['b']      = 10 bytes (x86, little-endia
 Runs longer than `INT_MAX` are split into records of at most `INT_MAX`, and
 the reference `wzip` does the same, so the outputs still match.
 
+### Archive format (`-r`)
+
+Plain mode joins all inputs into ONE stream (like `cat f1 f2 | gzip`), so file
+names are lost. Archive mode wraps the same RLE records in a small container
+(full description in `include/archive.h`):
+
+```
+magic    00 00 00 00 'P' 'Z' 'A' 'R'   (8 bytes)
+version  01
+entry    type 'D' (folder) or 'F' (file) | mode (4 B) | name length (2 B) | name
+         'F' only: original size (8 B) | RLE records adding up to that size
+...      one entry per file / folder, a folder always before its contents
+end      'E'
+```
+
+- **Why four zero bytes first?** A plain stream starts with a record count,
+  which is never 0, so `unzip` can tell the two formats apart with no
+  ambiguity, and plain mode stays byte-for-byte identical to `wzip`.
+- **Why no "compressed size" field?** The reader decodes records until their
+  counts reach the original size. pzip can therefore stream the archive to
+  stdout (a pipe can't seek back to fill in a size).
+- **Names.** Each argument is stored under its last path component
+  (`pzip -r ../photos/2024` stores `2024/...`); `pzip -r .` stores the
+  folder's contents. Headers use fixed little-endian integers.
+- **How it stays parallel.** File chunks go through the same queue, pool and
+  semaphore chain. Inside the ordered critical section, the first chunk of a
+  file writes its header (plus any folders/empty files before it), and the
+  last chunk writes its pending run, so runs are never merged across files.
+  Archives are identical for every thread count and chunk size (tested).
+- **Safe extraction.** `unzip` refuses absolute names and `..` parts ("zip
+  slip"), never writes through an existing symbolic link (`O_NOFOLLOW`,
+  `fstatat(AT_SYMLINK_NOFOLLOW)`), and doesn't overwrite files without `-o`.
+  Symbolic links and special files inside folders are skipped with a warning
+  when archiving, and an archive written into the folder being archived
+  skips itself.
+
 ---
 
 ## Project layout
@@ -96,17 +150,19 @@ pzip/
 ├── Makefile            all, test, unit, valgrind, tsan, asan, bench, clean
 ├── README.md           this file
 ├── include/
+│   ├── archive.h       archive format (-r) + folder-walk / header API
 │   ├── queue.h         job_t + bounded job queue API
 │   ├── rle.h           record format, rle_buf_t, rle_run_t, encode/write API
 │   └── threadpool.h    fixed-size worker pool API
 ├── src/
 │   ├── main.c          args, mmap, chunking, semaphore chain, boundary merge, cleanup
+│   ├── archive.c       archive mode: walk folders, write entry headers
 │   ├── queue.c         circular buffer + mutex + 2 condition variables
 │   ├── threadpool.c    create workers, worker loop, shutdown (done flag + join)
 │   └── rle.c           RLE-encode one chunk into a growing buffer
 ├── tools/
 │   ├── wzip.c          single-threaded reference compressor (shares no code with pzip)
-│   └── unzip.c         decompressor, used to check the round trip
+│   └── unzip.c         decompressor (plain streams) + archive extract / list
 └── tests/
     ├── run_tests.sh    end-to-end tests (pzip == wzip, unzip(pzip) == input, errors)
     ├── gen_data.sh     generates test inputs (tiny, empty, repetitive, random, 213 MB)
@@ -341,10 +397,10 @@ creation.
 |---|---|---|
 | `make` | builds with `-Wall -Wextra -O2 -pthread` | **0 warnings** (also 0 with `-Wpedantic -Wshadow -Wconversion -Wsign-conversion`) |
 | `make unit` | `test_rle`: exact bytes, empty/1-byte, growth past 4 KiB, NUL/0xFF bytes, INT_MAX split. `test_queue`: FIFO + wrap-around, close semantics, 1 producer × 4 consumers × 100,000 jobs through a 4-slot queue (each job delivered exactly once, in order), `close` wakes blocked threads | all pass |
-| `make test` | 106 end-to-end checks (below) | **106 passed, 0 failed** |
+| `make test` | 135 end-to-end checks (below) | **135 passed, 0 failed** |
 | `make valgrind` | memcheck with `--leak-check=full --errors-for-leak-kinds=all` on 6 scenarios, including tiny chunks and error paths | **"All heap blocks were freed -- no leaks are possible", 0 errors** |
-| `make tsan` | ThreadSanitizer build of pzip + queue test, 101 checks (all but the 213 MB file) | **no data races reported** |
-| `make asan` | AddressSanitizer + UBSan build, 101 checks | **no errors** |
+| `make tsan` | ThreadSanitizer build of pzip + queue test, 129 checks (all but the 213 MB files) | **no data races reported** |
+| `make asan` | AddressSanitizer + UBSan build, 129 checks | **no errors** |
 
 What `tests/run_tests.sh` covers, for each input and several configurations
 (`PZIP_THREADS=1/2/3/16`, `PZIP_CHUNK=1/2/7/4099/65536/1048575`):
@@ -363,6 +419,18 @@ file. Then a stress loop: 20 runs with 11-byte chunks and 16 threads must
 all be identical. Exact-byte checks don't rely on wzip at all, and error
 handling is tested too (usage message, missing/unreadable file, directory,
 no partial output, bad `PZIP_CHUNK`/`PZIP_THREADS`/`-t`).
+
+Archive mode (`-r`): exact archive bytes for a small file; a nested folder
+(empty folder, empty file, binary file, a name with spaces, an executable
+script, a run that continues from one file into the next) restored with
+`diff -r` identical, and the **archive itself byte-identical** across 1, 3,
+16 threads and 7-byte chunks; several files back as separate files; the
+213 MB file inside an archive; `-l`; refusing to overwrite without `-o`;
+`pzip -r .` not including its own output; symbolic links skipped;
+duplicate names, missing inputs and truncated archives rejected; and
+hand-made malicious archives (`../evil.txt`, `a/../../evil.txt`, an absolute
+path, `./x`, `a//b`, a destination folder that is a symlink) all refused,
+with nothing written outside the destination.
 
 **Testing the testers.** A clean sanitizer run only means something if the
 tool would have caught the bug. I verified both tools on deliberately broken
@@ -462,6 +530,10 @@ one or two of them.
   DEFLATE, as `pigz` does).
 - The run scan could compare 8 to 32 bytes at a time (SWAR/SIMD) instead of
   one byte per iteration.
+- **Archive mode** maps every file at once, so a folder with more than about
+  65,000 non-empty files would hit Linux's `vm.max_map_count`; mapping files
+  lazily (or in batches) would lift that. Symbolic links, owners and
+  timestamps are not stored.
 
 ---
 
@@ -548,3 +620,15 @@ single-threaded pzip. Instrumenting showed the ordered write is only about
 buffer, so finished results are parked and the worker moves on, with a
 bounded window to cap memory. Smaller improvements: a semaphore ring instead
 of one per job, a portable fixed-width format, and a SIMD run scan.
+
+**11. How did you add folder support without breaking the parallel design?**
+Plain mode had to stay byte-identical to `wzip`, so archive mode is a
+separate container (`-r`) whose magic starts with a count of 0, which no
+plain stream can have. Folders are walked first (sorted, so output is
+deterministic), and every file's chunks go through the same queue, pool and
+semaphore chain. The only change is inside the ordered critical section: a
+file's first chunk writes its header, and its last chunk writes its pending
+run, so runs never merge across files. The header stores the original size
+instead of the compressed size, so the archive can still stream to stdout.
+On extraction, names with `..` or a leading `/` are refused and existing
+symlinks are never followed, which blocks "zip slip" attacks.
